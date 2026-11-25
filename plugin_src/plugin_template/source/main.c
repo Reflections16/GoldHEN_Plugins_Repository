@@ -26,7 +26,6 @@
 #include <Common.h>
 #include "plugin_common.h"
 #include <orbis/libkernel.h>
-#include <kernel.h>
 
 // ============================================================
 // CONFIGURATION
@@ -75,6 +74,7 @@ int32_t sceRtcGetCurrentTick(SceRtcTick *t);
 int32_t sceRtcSetCurrentTick(const SceRtcTick *t);
 int32_t sceKernelGetProcessTitleId(char *titleId, size_t len);
 int32_t sceKernelSendNotificationRequest(int32_t device, void *req, size_t size, int32_t blocking);
+int32_t sceKernelSleep(unsigned int seconds);
 
 // ============================================================
 // RESOLVED FUNCTION POINTERS
