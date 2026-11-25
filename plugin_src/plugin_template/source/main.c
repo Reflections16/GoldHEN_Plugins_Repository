@@ -73,7 +73,6 @@ int32_t sceNpTrophyGetErrorString(int32_t err, char *buf, size_t len);
 int32_t sceRtcGetCurrentTick(SceRtcTick *t);
 int32_t sceRtcSetCurrentTick(const SceRtcTick *t);
 int32_t sceKernelGetProcessTitleId(char *titleId, size_t len);
-int32_t sceKernelSendNotificationRequest(int32_t device, void *req, size_t size, int32_t blocking);
 int32_t sceKernelSleep(unsigned int seconds);
 
 // ============================================================
@@ -89,7 +88,6 @@ static int32_t (*real_sceNpTrophyGetErrorString)(int32_t, char *, size_t) = NULL
 static int32_t (*real_sceRtcGetCurrentTick)(SceRtcTick *) = NULL;
 static int32_t (*real_sceRtcSetCurrentTick)(const SceRtcTick *) = NULL;
 static int32_t (*real_sceKernelGetProcessTitleId)(char *, size_t) = NULL;
-static int32_t (*real_sceKernelSendNotificationRequest)(int32_t, void *, size_t, int32_t) = NULL;
 
 // ============================================================
 // GLOBAL STATE
@@ -220,7 +218,6 @@ static void resolve_symbols(void) {
     }
     if (kernel_mod) {
         real_sceKernelGetProcessTitleId = (void*)dlsym(kernel_mod, "sceKernelGetProcessTitleId"); LOG("GetProcessTitleId=%p", real_sceKernelGetProcessTitleId);
-        real_sceKernelSendNotificationRequest = (void*)dlsym(kernel_mod, "sceKernelSendNotificationRequest"); LOG("SendNotification=%p", real_sceKernelSendNotificationRequest);
     }
     LOG("resolve_symbols: DONE (np=%p)", np_mod);
 }
@@ -346,7 +343,6 @@ static void process_unlock_queue(void) {
     
     dump_trophy_list();
     
-    int processed = 0;
     for (int i = 0; i < g_queue_count; i++) {
         if (g_unlock_queue[i].processed) continue;
         
@@ -437,11 +433,9 @@ int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandl
     }
     
     if (!g_init_done) {
-        char titleId[16] = {0};
         if (real_sceKernelGetProcessTitleId) {
             real_sceKernelGetProcessTitleId(g_title_id, sizeof(g_title_id));
         }
-        strncpy(g_title_id, g_title_id, sizeof(g_title_id)-1);
         
         const char *npwr = resolve_npwr(g_title_id);
         if (npwr) {
@@ -453,7 +447,7 @@ int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandl
             LOG("WARNING: Unknown Title ID: %s", g_title_id);
             NOTIFY("unknown game: %s", g_title_id);
         }
-        g_init_done = 1;
+        g_init_done = 1
     }
     
     g_ctx = ctx;
