@@ -1,618 +1,413 @@
-/**
- * trophy_restore — PS4 Trophy Restoration Plugin for GoldHEN
- * Version: 2.2.1 (Fixed HOOK_INIT placement for GoldHEN SDK)
+/*
+ * Trophy Syscall Logger — GoldHEN Plugin
+ * Logs all trophy-related syscalls + RTC/time sources
+ * Compatible with GoldHEN plugin template structure
  */
 
 #include <stdio.h>
-#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <stdatomic.h>
-#include <dlfcn.h>
+#include <stdarg.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
-#include <Common.h>
 #include "plugin_common.h"
-#include <orbis/libkernel.h>
-#include <Detour.h>
 
-/* ────────────────────────────── Constants ────────────────────────────── */
+// ==================== PLUGIN METADATA ====================
 
-#define LIST_PATH           "/data/trophy_unlock.txt"
-#define DONE_PATH           "/data/trophy_unlock.done"
-#define LOG_PATH            "/data/trophy_restore_log.txt"
-#define CFG_PATH            "/data/trophy_restore.cfg"
-#define GAMES_PATH          "/data/trophy_games.txt"
+attr_public const char *g_pluginName = "trophy_logger";
+attr_public const char *g_pluginDesc = "Logs all trophy syscalls and RTC/time sources for debugging";
+attr_public const char *g_pluginAuth = "dsvas";
+attr_public uint32_t g_pluginVersion = 0x00000100; // 1.00
 
-#define MAX_TROPHIES        256
-#define MAX_LINE_LEN        256
-#define MAX_GAMES           128
-#define DEFAULT_STARTUP_DELAY 3
+// ==================== CONSTANTS ====================
 
-#define RTC_EPOCH_OFFSET    62135596800ULL
-#define USEC_PER_SEC        1000000ULL
+#define PLUGIN_NAME "trophy_logger"
+#define LOG_PATH "/data/trophy_syscalls.log"
+#define MAX_LOG_LINE 1024
+#define UDP_LOG_PORT 9023
 
-/* ────────────────────────────── Plugin Metadata ────────────────────────────── */
-
-attr_public const char *g_pluginName = "trophy_restore";
-attr_public const char *g_pluginDesc = "Trophy restoration with custom timestamps (v2.2.1)";
-attr_public const char *g_pluginAuth = "production";
-attr_public u32 g_pluginVersion = 0x00020201;
-
-/* ────────────────────────────── Types ────────────────────────────── */
-
-typedef int32_t SceNpTrophyContext;
-typedef int32_t SceNpTrophyHandle;
-typedef uint64_t SceNpTrophyId;
-
-typedef struct { int64_t tv_sec; int64_t tv_usec; } SceKernelTimeval;
-typedef struct { uint64_t tick; } SceRtcTick;
+// ==================== HOOK STRUCTURES ====================
 
 typedef struct {
-    SceNpTrophyId id;
-    int64_t       timestamp;
-    int           processed;
-} TrophyUnlock;
+    const char *name;
+    void *original;
+    void *hook;
+    int syscall_num;
+} hook_t;
 
-typedef struct {
-    char cusa[16];
-    char npwr[32];
-} GameMapEntry;
+// Logging state
+static int log_fd = -1;
+static struct sockaddr_in udp_addr;
+static int udp_sock = -1;
+static int udp_enabled = 0;
 
-/* ────────────────────────────── Forward Declarations (SDK Stubs) ────────────────────────────── */
+// Forward declarations
+static void log_write(const char *fmt, ...);
+static void log_syscall(const char *name, int syscall_num, uint64_t *args, int nargs, int64_t ret);
+static int init_logging(void);
+static void cleanup_logging(void);
+static int init_udp_logging(void);
+static void cleanup_udp_logging(void);
+static int install_hooks(void);
+static void remove_hooks(void);
 
-int32_t sceNpTrophyInit(const char *commId, const char *svcLabel);
-int32_t sceNpTrophyCreateContext(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt);
-int32_t sceNpTrophyCreateHandle(SceNpTrophyHandle *h);
-int32_t sceNpTrophyRegisterContext(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt);
-int32_t sceNpTrophyUnlockTrophy(SceNpTrophyContext ctx, SceNpTrophyHandle h, SceNpTrophyId id, SceNpTrophyId *platinumId);
-int32_t sceNpTrophyGetTrophyList(SceNpTrophyContext ctx, SceNpTrophyHandle h, SceNpTrophyId *ids, uint32_t *count, uint64_t opt);
-int32_t sceNpTrophyGetErrorString(int32_t err, char *buf, size_t len);
-int32_t sceRtcGetCurrentTick(SceRtcTick *t);
-int32_t sceRtcSetCurrentTick(const SceRtcTick *t);
-int32_t sceKernelGetProcessTitleId(char *titleId, size_t len);
-int32_t sceKernelSleep(unsigned int seconds);
+// ==================== SYSCALL HOOK MACROS ====================
 
-/* ────────────────────────────── HOOK_INIT REMOVED ────────────────────────────── */
-/* Manual Detour hooking used instead (no HOOK32 macro - needs link-time symbols) */
-/* HOOK_INIT(sceNpTrophyInit); */
-/* HOOK_INIT(sceNpTrophyCreateContext); */
-/* HOOK_INIT(sceNpTrophyCreateHandle); */
-/* HOOK_INIT(sceNpTrophyRegisterContext); */
+#define HOOK_SYSCALL(num, name, nargs) \
+    static int64_t hook_##name(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, \
+                               uint64_t arg5, uint64_t arg6, uint64_t arg7, uint64_t arg8) { \
+        int64_t ret; \
+        uint64_t args[] = {arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8}; \
+        typeof(hook_##name) *orig = (typeof(hook_##name) *)hooks[hook_idx_##name].original; \
+        ret = orig(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8); \
+        log_syscall(name, num, args, nargs, ret); \
+        return ret; \
+    }
 
-/* ────────────────────────────── Globals ────────────────────────────── */
+// ==================== TROPHY API HOOKS ====================
 
-static int32_t (*real_sceNpTrophyInit)(const char *, const char *) = NULL;
-static int32_t (*real_sceNpTrophyCreateContext)(SceNpTrophyContext *, int32_t, uint32_t, uint64_t) = NULL;
-static int32_t (*real_sceNpTrophyCreateHandle)(SceNpTrophyHandle *) = NULL;
-static int32_t (*real_sceNpTrophyRegisterContext)(SceNpTrophyContext, SceNpTrophyHandle, uint64_t) = NULL;
-static int32_t (*real_sceNpTrophyUnlockTrophy)(SceNpTrophyContext, SceNpTrophyHandle, SceNpTrophyId, SceNpTrophyId *) = NULL;
-static int32_t (*real_sceNpTrophyGetTrophyList)(SceNpTrophyContext, SceNpTrophyHandle, SceNpTrophyId *, uint32_t *, uint64_t) = NULL;
-static int32_t (*real_sceNpTrophyGetErrorString)(int32_t, char *, size_t) = NULL;
-static int32_t (*real_sceRtcGetCurrentTick)(SceRtcTick *) = NULL;
-static int32_t (*real_sceRtcSetCurrentTick)(const SceRtcTick *) = NULL;
-static int32_t (*real_sceKernelGetProcessTitleId)(char *, size_t) = NULL;
+HOOK_SYSCALL(540, sceNpTrophyRegisterContext, 4)
+HOOK_SYSCALL(541, sceNpTrophyUnregisterContext, 1)
+HOOK_SYSCALL(542, sceNpTrophyGetTrophyData, 5)
+HOOK_SYSCALL(543, sceNpTrophyGetTrophyList, 6)
+HOOK_SYSCALL(544, sceNpTrophyUnlockTrophy, 4)
+HOOK_SYSCALL(545, sceNpTrophyCreateHandle, 3)
+HOOK_SYSCALL(546, sceNpTrophyDestroyHandle, 1)
+HOOK_SYSCALL(547, sceNpTrophyGetRequiredDiskSpace, 3)
+HOOK_SYSCALL(548, sceNpTrophyInit, 2)
+HOOK_SYSCALL(549, sceNpTrophyTerm, 0)
 
-static void *g_np_mod = NULL;
-static void *g_rtc_mod = NULL;
-static void *g_kernel_mod = NULL;
+// ==================== FILE HOOKS ====================
 
-static SceNpTrophyContext g_ctx = -1;
-static SceNpTrophyHandle  g_handle = -1;
+HOOK_SYSCALL(5, open, 3)
+HOOK_SYSCALL(3, close, 1)
+HOOK_SYSCALL(4, read, 3)
+HOOK_SYSCALL(4, write, 3)
+HOOK_SYSCALL(477, mkdir, 2)
+HOOK_SYSCALL(188, stat, 2)
+HOOK_SYSCALL(189, lstat, 2)
 
-static _Atomic int g_done = 0;
-static _Atomic int g_hooks_installed = 0;
-static _Atomic int g_symbols_resolved = 0;
-static _Atomic int g_init_done = 0;
+// ==================== DYNLIB HOOKS ====================
 
-static char g_current_npwr[32] = {0};
-static char g_title_id[16] = {0};
+HOOK_SYSCALL(598, sys_dynlib_prepare_dlclose, 1)
+HOOK_SYSCALL(599, sys_dynlib_dlsym, 3)
+HOOK_SYSCALL(600, sys_dynlib_dlopen, 3)
 
-static TrophyUnlock g_unlock_queue[MAX_TROPHIES];
-static int g_queue_count = 0;
+// ==================== THREAD HOOKS ====================
 
-static GameMapEntry g_game_map[MAX_GAMES];
-static int g_game_map_count = 0;
+HOOK_SYSCALL(461, sys_thr_create, 6)
+HOOK_SYSCALL(462, sys_thr_exit, 1)
+HOOK_SYSCALL(463, sys_thr_suspend, 2)
+HOOK_SYSCALL(464, sys_thr_resume, 1)
 
-static int g_startup_delay = DEFAULT_STARTUP_DELAY;
-static int g_test_mode = 0;
+// ==================== IPC HOOKS ====================
 
-/* ────────────────────────────── Logging / Notify ────────────────────────────── */
+HOOK_SYSCALL(525, sys_kmq_open, 3)
+HOOK_SYSCALL(526, sys_kmq_close, 1)
+HOOK_SYSCALL(527, sys_kmq_send, 4)
+HOOK_SYSCALL(528, sys_kmq_recv, 5)
+HOOK_SYSCALL(529, sys_kmq_notify, 3)
 
-static void logf_(const char *fmt, ...) {
-    FILE *f = fopen(LOG_PATH, "a");
-    if (!f) return;
+// ==================== TIME/RTC HOOKS (Trophy Timestamp Sources) ====================
+
+HOOK_SYSCALL(340, sceRtcGetCurrentTick, 1)
+HOOK_SYSCALL(341, sceRtcGetCurrentClock, 2)
+HOOK_SYSCALL(342, sceRtcGetTime_t, 1)
+HOOK_SYSCALL(343, sceRtcSetTime_t, 1)
+HOOK_SYSCALL(344, sceRtcGetTickResolution, 1)
+HOOK_SYSCALL(345, sceRtcConvertUtcToLocalTime, 3)
+HOOK_SYSCALL(346, sceRtcConvertLocalTimeToUtc, 3)
+HOOK_SYSCALL(607, sceNetCtlGetInfo, 4)
+HOOK_SYSCALL(14, gettimeofday, 2)
+HOOK_SYSCALL(169, clock_gettime, 2)
+HOOK_SYSCALL(170, clock_settime, 2)
+
+// ==================== HOOK ARRAY ====================
+
+static hook_t hooks[] = {
+    // Trophy API
+    {"sceNpTrophyRegisterContext", NULL, (void *)hook_sceNpTrophyRegisterContext, 540},
+    {"sceNpTrophyUnregisterContext", NULL, (void *)hook_sceNpTrophyUnregisterContext, 541},
+    {"sceNpTrophyGetTrophyData", NULL, (void *)hook_sceNpTrophyGetTrophyData, 542},
+    {"sceNpTrophyGetTrophyList", NULL, (void *)hook_sceNpTrophyGetTrophyList, 543},
+    {"sceNpTrophyUnlockTrophy", NULL, (void *)hook_sceNpTrophyUnlockTrophy, 544},
+    {"sceNpTrophyCreateHandle", NULL, (void *)hook_sceNpTrophyCreateHandle, 545},
+    {"sceNpTrophyDestroyHandle", NULL, (void *)hook_sceNpTrophyDestroyHandle, 546},
+    {"sceNpTrophyGetRequiredDiskSpace", NULL, (void *)hook_sceNpTrophyGetRequiredDiskSpace, 547},
+    {"sceNpTrophyInit", NULL, (void *)hook_sceNpTrophyInit, 548},
+    {"sceNpTrophyTerm", NULL, (void *)hook_sceNpTrophyTerm, 549},
+    // Files
+    {"open", NULL, (void *)hook_open, 5},
+    {"close", NULL, (void *)hook_close, 3},
+    {"read", NULL, (void *)hook_read, 4},
+    {"write", NULL, (void *)hook_write, 4},
+    {"mkdir", NULL, (void *)hook_mkdir, 477},
+    {"stat", NULL, (void *)hook_stat, 188},
+    {"lstat", NULL, (void *)hook_lstat, 189},
+    // Dynlib
+    {"sys_dynlib_prepare_dlclose", NULL, (void *)hook_sys_dynlib_prepare_dlclose, 598},
+    {"sys_dynlib_dlsym", NULL, (void *)hook_sys_dynlib_dlsym, 599},
+    {"sys_dynlib_dlopen", NULL, (void *)hook_sys_dynlib_dlopen, 600},
+    // Threads
+    {"sys_thr_create", NULL, (void *)hook_sys_thr_create, 461},
+    {"sys_thr_exit", NULL, (void *)hook_sys_thr_exit, 462},
+    {"sys_thr_suspend", NULL, (void *)hook_sys_thr_suspend, 463},
+    {"sys_thr_resume", NULL, (void *)hook_sys_thr_resume, 464},
+    // IPC
+    {"sys_kmq_open", NULL, (void *)hook_sys_kmq_open, 525},
+    {"sys_kmq_close", NULL, (void *)hook_sys_kmq_close, 526},
+    {"sys_kmq_send", NULL, (void *)hook_sys_kmq_send, 527},
+    {"sys_kmq_recv", NULL, (void *)hook_sys_kmq_recv, 528},
+    {"sys_kmq_notify", NULL, (void *)hook_sys_kmq_notify, 529},
+    // Time/RTC
+    {"sceRtcGetCurrentTick", NULL, (void *)hook_sceRtcGetCurrentTick, 340},
+    {"sceRtcGetCurrentClock", NULL, (void *)hook_sceRtcGetCurrentClock, 341},
+    {"sceRtcGetTime_t", NULL, (void *)hook_sceRtcGetTime_t, 342},
+    {"sceRtcSetTime_t", NULL, (void *)hook_sceRtcSetTime_t, 343},
+    {"sceRtcGetTickResolution", NULL, (void *)hook_sceRtcGetTickResolution, 344},
+    {"sceRtcConvertUtcToLocalTime", NULL, (void *)hook_sceRtcConvertUtcToLocalTime, 345},
+    {"sceRtcConvertLocalTimeToUtc", NULL, (void *)hook_sceRtcConvertLocalTimeToUtc, 346},
+    {"sceNetCtlGetInfo", NULL, (void *)hook_sceNetCtlGetInfo, 607},
+    {"gettimeofday", NULL, (void *)hook_gettimeofday, 14},
+    {"clock_gettime", NULL, (void *)hook_clock_gettime, 169},
+    {"clock_settime", NULL, (void *)hook_clock_settime, 170},
+};
+
+#define HOOK_COUNT (sizeof(hooks) / sizeof(hooks[0]))
+
+// Hook indices
+#define hook_idx_sceNpTrophyRegisterContext 0
+#define hook_idx_sceNpTrophyUnregisterContext 1
+#define hook_idx_sceNpTrophyGetTrophyData 2
+#define hook_idx_sceNpTrophyGetTrophyList 3
+#define hook_idx_sceNpTrophyUnlockTrophy 4
+#define hook_idx_sceNpTrophyCreateHandle 5
+#define hook_idx_sceNpTrophyDestroyHandle 6
+#define hook_idx_sceNpTrophyGetRequiredDiskSpace 7
+#define hook_idx_sceNpTrophyInit 8
+#define hook_idx_sceNpTrophyTerm 9
+#define hook_idx_open 10
+#define hook_idx_close 11
+#define hook_idx_read 12
+#define hook_idx_write 13
+#define hook_idx_mkdir 14
+#define hook_idx_stat 15
+#define hook_idx_lstat 16
+#define hook_idx_sys_dynlib_prepare_dlclose 17
+#define hook_idx_sys_dynlib_dlsym 18
+#define hook_idx_sys_dynlib_dlopen 19
+#define hook_idx_sys_thr_create 20
+#define hook_idx_sys_thr_exit 21
+#define hook_idx_sys_thr_suspend 22
+#define hook_idx_sys_thr_resume 23
+#define hook_idx_sys_kmq_open 24
+#define hook_idx_sys_kmq_close 25
+#define hook_idx_sys_kmq_send 26
+#define hook_idx_sys_kmq_recv 27
+#define hook_idx_sys_kmq_notify 28
+#define hook_idx_sceRtcGetCurrentTick 29
+#define hook_idx_sceRtcGetCurrentClock 30
+#define hook_idx_sceRtcGetTime_t 31
+#define hook_idx_sceRtcSetTime_t 32
+#define hook_idx_sceRtcGetTickResolution 33
+#define hook_idx_sceRtcConvertUtcToLocalTime 34
+#define hook_idx_sceRtcConvertLocalTimeToUtc 35
+#define hook_idx_sceNetCtlGetInfo 36
+#define hook_idx_gettimeofday 37
+#define hook_idx_clock_gettime 38
+#define hook_idx_clock_settime 39
+
+// ==================== LOGGING ====================
+
+static void log_write(const char *fmt, ...) {
+    char buf[MAX_LOG_LINE];
     va_list ap;
+    int len;
+
     va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
+    len = vsnprintf(buf, MAX_LOG_LINE, fmt, ap);
     va_end(ap);
-    fclose(f);
-}
 
-#define LOG(fmt, ...)  logf_("[%s:%d] " fmt "\n", __FUNCTION__, __LINE__, ##__VA_ARGS__)
+    if (len <= 0) return;
 
-static void notify(const char *fmt, ...) {
-    char buf[256];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    final_printf("[trophy_restore] %s\n", buf);
-}
-
-#define NOTIFY(fmt, ...)  notify(fmt, ##__VA_ARGS__)
-
-/* ────────────────────────────── Config Parsing ────────────────────────────── */
-
-static void trim(char *s) {
-    char *e = s + strlen(s) - 1;
-    while (e >= s && (*e == '\n' || *e == '\r' || *e == ' ' || *e == '\t')) *e-- = '\0';
-    while (*s == ' ' || *s == '\t') memmove(s, s+1, strlen(s));
-}
-
-static void load_config(void) {
-    FILE *f = fopen(CFG_PATH, "r");
-    if (!f) return;
-    char line[MAX_LINE_LEN];
-    while (fgets(line, sizeof(line), f)) {
-        trim(line);
-        if (!line[0] || line[0] == '#') continue;
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        char *key = line;
-        char *val = eq + 1;
-        trim(key); trim(val);
-        if (strcmp(key, "startup_delay") == 0) {
-            g_startup_delay = atoi(val);
-            if (g_startup_delay < 0) g_startup_delay = 0;
-            if (g_startup_delay > 30) g_startup_delay = 30;
-        } else if (strcmp(key, "test_mode") == 0) {
-            g_test_mode = atoi(val) ? 1 : 0;
-        }
-    }
-    fclose(f);
-    LOG("config: startup_delay=%d test_mode=%d", g_startup_delay, g_test_mode);
-}
-
-static void load_game_map(void) {
-    static const GameMapEntry builtin[] = {
-        {"CUSA00028", "NPWR05236_00"}, {"CUSA01395", "NPWR05212_00"},
-        {"CUSA02344", "NPWR09798_00"}, {"CUSA02344", "NPWR09799_00"},
-        {"CUSA02344", "NPWR09801_00"}, {"CUSA02357", "NPWR09525_00"},
-        {"CUSA05380", "NPWR11068_00"}, {"CUSA08308", "NPWR13872_00"},
-        {"CUSA10249", "NPWR13348_00"}, {"CUSA10960", "NPWR15392_00"},
-        {"CUSA11995", "NPWR09167_00"}, {"CUSA36843", "NPWR27622_00"},
-        {"CUSA00419", "NPWR02542_00"},
-    };
-    for (size_t i = 0; i < sizeof(builtin)/sizeof(builtin[0]); i++) {
-        if (g_game_map_count < MAX_GAMES)
-            g_game_map[g_game_map_count++] = builtin[i];
+    // File logging
+    if (log_fd >= 0) {
+        write(log_fd, buf, len);
+        fsync(log_fd);
     }
 
-    FILE *f = fopen(GAMES_PATH, "r");
-    if (!f) return;
-    char line[MAX_LINE_LEN];
-    while (fgets(line, sizeof(line), f) && g_game_map_count < MAX_GAMES) {
-        trim(line);
-        if (!line[0] || line[0] == '#') continue;
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        char *cusa = line;
-        char *npwr = eq + 1;
-        trim(cusa); trim(npwr);
-        if (strlen(cusa) >= sizeof(g_game_map[0].cusa) ||
-            strlen(npwr) >= sizeof(g_game_map[0].npwr)) continue;
-        strcpy(g_game_map[g_game_map_count].cusa, cusa);
-        strcpy(g_game_map[g_game_map_count].npwr, npwr);
-        g_game_map_count++;
-    }
-    fclose(f);
-    LOG("game_map: %d entries loaded", g_game_map_count);
-}
-
-static const char *resolve_npwr(const char *cusa) {
-    for (int i = 0; i < g_game_map_count; i++)
-        if (strcmp(cusa, g_game_map[i].cusa) == 0)
-            return g_game_map[i].npwr;
-    return NULL;
-}
-
-/* ────────────────────────────── Time Parsing ────────────────────────────── */
-
-static int64_t parse_time(const char *s) {
-    int y, mo, d, h, mi, sec = 0;
-    int n = sscanf(s, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &sec);
-    if (n < 5) {
-        n = sscanf(s, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &sec);
-        if (n < 5) return 0;
-    }
-    if (n == 5) sec = 0;
-
-    static const int mdays[] = {0,31,59,90,120,151,181,212,243,273,304,334};
-    int leap = (y%4==0 && (y%100!=0 || y%400==0));
-    int doy = mdays[mo-1] + d - 1 + (mo>2 && leap);
-    int64_t days = (int64_t)(y-1970)*365 + (y-1969)/4 - (y-1901)/100 + (y-1601)/400 + doy;
-    return days*86400 + h*3600 + mi*60 + sec;
-}
-
-/* ────────────────────────────── Queue Loading ────────────────────────────── */
-
-static void sort_unlock_queue_by_time(void) {
-    for (int i = 0; i < g_queue_count - 1; i++)
-        for (int j = 0; j < g_queue_count - i - 1; j++)
-            if (g_unlock_queue[j].timestamp > g_unlock_queue[j+1].timestamp) {
-                TrophyUnlock tmp = g_unlock_queue[j];
-                g_unlock_queue[j] = g_unlock_queue[j+1];
-                g_unlock_queue[j+1] = tmp;
-            }
-    LOG("sort_queue: sorted by timestamp (oldest first)");
-    for (int i = 0; i < g_queue_count; i++)
-        LOG("  [%d] id=0x%llx time=%lld", i,
-            (unsigned long long)g_unlock_queue[i].id,
-            (long long)g_unlock_queue[i].timestamp);
-}
-
-static void load_unlock_list(void) {
-    FILE *f = fopen(LIST_PATH, "r");
-    if (!f) {
-        LOG("load_unlock_list: file not found");
-        return;
-    }
-    char line[MAX_LINE_LEN];
-    g_queue_count = 0;
-    int skipped = 0;
-    while (fgets(line, sizeof(line), f) && g_queue_count < MAX_TROPHIES) {
-        trim(line);
-        if (!line[0] || line[0] == '#') continue;
-        if (!strncmp(line, "tz=", 3)) continue;
-
-        char id_str[64], time_str[64];
-        if (sscanf(line, "%63[^;];%63s", id_str, time_str) != 2) {
-            skipped++; continue;
-        }
-        SceNpTrophyId id = 0;
-        if (id_str[0]=='0' && (id_str[1]=='x' || id_str[1]=='X'))
-            sscanf(id_str, "%llx", (unsigned long long*)&id);
-        else {
-            skipped++; continue;
-        }
-        int64_t ts = parse_time(time_str);
-        if (!ts) { skipped++; continue; }
-
-        g_unlock_queue[g_queue_count].id = id;
-        g_unlock_queue[g_queue_count].timestamp = ts;
-        g_unlock_queue[g_queue_count].processed = 0;
-        g_queue_count++;
-    }
-    fclose(f);
-    if (skipped) LOG("load_unlock_list: skipped %d malformed lines", skipped);
-    if (g_queue_count == MAX_TROPHIES)
-        LOG("load_unlock_list: WARNING: queue full (MAX_TROPHIES=%d), remaining entries ignored", MAX_TROPHIES);
-    sort_unlock_queue_by_time();
-    LOG("load_unlock_list: loaded %d trophies", g_queue_count);
-}
-
-/* ────────────────────────────── Hook Forward Declarations ────────────────────────────── */
-/* MUST be before install_hooks() because HOOK32 macro takes &(name##_hook) */
-/* DO NOT use static - hook functions need external linkage for detour mechanism */
-
-int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel);
-int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt);
-int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h);
-int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt);
-
-/* ────────────────────────────── Symbol Resolution & Hooking ────────────────────────────── */
-/* Detour objects for manual hooking (no HOOK32 macro - it needs link-time symbols) */
-/* Detour struct is defined in SDK/include/Detour.h */
-#include <Detour.h>
-
-static Detour g_detour_sceNpTrophyInit;
-static Detour g_detour_sceNpTrophyCreateContext;
-static Detour g_detour_sceNpTrophyCreateHandle;
-static Detour g_detour_sceNpTrophyRegisterContext;
-static int g_detours_initialized = 0;
-
-static void resolve_symbols(void) {
-    if (atomic_exchange(&g_symbols_resolved, 1)) return;
-    LOG("resolve_symbols: START");
-
-    g_np_mod    = dlopen("libSceNpTrophy.sprx", RTLD_NOW);
-    g_rtc_mod   = dlopen("libSceRtc.sprx", RTLD_NOW);
-    g_kernel_mod = dlopen("libSceKernel.sprx", RTLD_NOW);
-
-    if (g_np_mod) {
-        real_sceNpTrophyInit               = dlsym(g_np_mod, "sceNpTrophyInit");
-        real_sceNpTrophyCreateContext      = dlsym(g_np_mod, "sceNpTrophyCreateContext");
-        real_sceNpTrophyCreateHandle       = dlsym(g_np_mod, "sceNpTrophyCreateHandle");
-        real_sceNpTrophyRegisterContext    = dlsym(g_np_mod, "sceNpTrophyRegisterContext");
-        real_sceNpTrophyUnlockTrophy       = dlsym(g_np_mod, "sceNpTrophyUnlockTrophy");
-        real_sceNpTrophyGetTrophyList      = dlsym(g_np_mod, "sceNpTrophyGetTrophyList");
-        real_sceNpTrophyGetErrorString     = dlsym(g_np_mod, "sceNpTrophyGetErrorString");
-        LOG("  NP symbols: Init=%p CC=%p CH=%p RC=%p UL=%p GL=%p GE=%p",
-            real_sceNpTrophyInit, real_sceNpTrophyCreateContext,
-            real_sceNpTrophyCreateHandle, real_sceNpTrophyRegisterContext,
-            real_sceNpTrophyUnlockTrophy, real_sceNpTrophyGetTrophyList,
-            real_sceNpTrophyGetErrorString);
-    }
-    if (g_rtc_mod) {
-        real_sceRtcGetCurrentTick = dlsym(g_rtc_mod, "sceRtcGetCurrentTick");
-        real_sceRtcSetCurrentTick = dlsym(g_rtc_mod, "sceRtcSetCurrentTick");
-        LOG("  RTC symbols: Get=%p Set=%p", real_sceRtcGetCurrentTick, real_sceRtcSetCurrentTick);
-    }
-    if (g_kernel_mod) {
-        real_sceKernelGetProcessTitleId = dlsym(g_kernel_mod, "sceKernelGetProcessTitleId");
-        LOG("  Kernel symbols: GetTitleId=%p", real_sceKernelGetProcessTitleId);
-    }
-    LOG("resolve_symbols: DONE");
-}
-
-static void install_hooks(void) {
-    if (atomic_exchange(&g_hooks_installed, 1)) return;
-    NOTIFY("installing hooks...");
-
-    if (!real_sceNpTrophyInit || !real_sceNpTrophyCreateContext ||
-        !real_sceNpTrophyCreateHandle || !real_sceNpTrophyRegisterContext) {
-        LOG("install_hooks: missing symbols, aborting");
-        return;
+    // UDP logging (real-time)
+    if (udp_enabled && udp_sock >= 0) {
+        sendto(udp_sock, buf, len, 0, (struct sockaddr *)&udp_addr, sizeof(udp_addr));
     }
 
-    Detour_Construct(&g_detour_sceNpTrophyInit, DetourMode_x32);
-    Detour_Construct(&g_detour_sceNpTrophyCreateContext, DetourMode_x32);
-    Detour_Construct(&g_detour_sceNpTrophyCreateHandle, DetourMode_x32);
-    Detour_Construct(&g_detour_sceNpTrophyRegisterContext, DetourMode_x32);
-
-    Detour_DetourFunction(&g_detour_sceNpTrophyInit, (uint64_t)real_sceNpTrophyInit, (void*)sceNpTrophyInit_hook);
-    Detour_DetourFunction(&g_detour_sceNpTrophyCreateContext, (uint64_t)real_sceNpTrophyCreateContext, (void*)sceNpTrophyCreateContext_hook);
-    Detour_DetourFunction(&g_detour_sceNpTrophyCreateHandle, (uint64_t)real_sceNpTrophyCreateHandle, (void*)sceNpTrophyCreateHandle_hook);
-    Detour_DetourFunction(&g_detour_sceNpTrophyRegisterContext, (uint64_t)real_sceNpTrophyRegisterContext, (void*)sceNpTrophyRegisterContext_hook);
-
-    g_detours_initialized = 1;
-    LOG("hooks installed (manual Detour)");
-    NOTIFY("hooks installed");
+    // Kernel log
+    final_printf("%s", buf);
 }
 
-static void uninstall_hooks(void) {
-    if (!atomic_load(&g_hooks_installed)) return;
+static void log_syscall(const char *name, int syscall_num, uint64_t *args, int nargs, int64_t ret) {
+    char arg_str[512] = {0};
+    char *p = arg_str;
+    int remaining = sizeof(arg_str) - 1;
 
-    if (g_detours_initialized) {
-        Detour_Destroy(&g_detour_sceNpTrophyInit);
-        Detour_Destroy(&g_detour_sceNpTrophyCreateContext);
-        Detour_Destroy(&g_detour_sceNpTrophyCreateHandle);
-        Detour_Destroy(&g_detour_sceNpTrophyRegisterContext);
-        g_detours_initialized = 0;
+    for (int i = 0; i < nargs && remaining > 0; i++) {
+        int written = snprintf(p, remaining, "arg%d=0x%llx%s", i, args[i], (i == nargs - 1) ? "" : ", ");
+        if (written > 0 && written < remaining) {
+            p += written;
+            remaining -= written;
+        } else break;
     }
-    atomic_store(&g_hooks_installed, 0);
-    LOG("hooks uninstalled");
+
+    log_write("[%s] syscall=%d (%s) %s -> ret=0x%llx (%ld)\n",
+              PLUGIN_NAME, syscall_num, name, arg_str, ret, ret);
 }
 
-static void close_modules(void) {
-    if (g_np_mod)    { dlclose(g_np_mod);    g_np_mod = NULL; }
-    if (g_rtc_mod)   { dlclose(g_rtc_mod);   g_rtc_mod = NULL; }
-    if (g_kernel_mod){ dlclose(g_kernel_mod); g_kernel_mod = NULL; }
-}
-
-/* ────────────────────────────── Trophy List Dump (Debug) ────────────────────────────── */
-
-static void dump_trophy_list(void) {
-    if (!real_sceNpTrophyGetTrophyList || g_ctx < 0 || g_handle < 0) return;
-    SceNpTrophyId ids[MAX_TROPHIES];
-    uint32_t count = MAX_TROPHIES;
-    int32_t r = real_sceNpTrophyGetTrophyList(g_ctx, g_handle, ids, &count, 0);
-    if (r >= 0 && count > 0) {
-        LOG("=== TROPHY LIST for %s (count=%u) ===", g_current_npwr, count);
-        for (uint32_t i = 0; i < count; i++)
-            LOG("  [%u] 0x%llx", i, (unsigned long long)ids[i]);
-        LOG("=== END LIST ===");
+static int init_logging(void) {
+    log_fd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (log_fd < 0) {
+        final_printf("[%s] Failed to open log file\n", PLUGIN_NAME);
+        return -1;
     }
+
+    init_udp_logging();
+
+    log_write("\n=== Trophy Logger Started ===\n");
+    log_write("Plugin: %s v%s\n", PLUGIN_NAME, "1.00");
+    log_write("Hooks installed: %d\n", HOOK_COUNT);
+    log_write("UDP logging: %s\n", udp_enabled ? "enabled (port 9023)" : "disabled");
+    log_write("================================\n\n");
+
+    return 0;
 }
 
-/* ────────────────────────────── Core Processing ────────────────────────────── */
+static void cleanup_logging(void) {
+    log_write("\n=== Trophy Logger Stopped ===\n");
 
-static void process_unlock_queue(void) {
-    if (atomic_load(&g_done)) return;
-    if (g_queue_count == 0) { LOG("process: queue empty"); return; }
-    if (g_ctx < 0 || g_handle < 0) { LOG("process: ctx/handle not ready"); return; }
+    if (log_fd >= 0) {
+        close(log_fd);
+        log_fd = -1;
+    }
+    cleanup_udp_logging();
+}
 
-    LOG("process: START, npwr=%s, queue=%d", g_current_npwr, g_queue_count);
-    dump_trophy_list();
+static int init_udp_logging(void) {
+    int fd = open("/data/trophy_logger_udp_enable", O_RDONLY);
+    if (fd >= 0) {
+        char buf[8] = {0};
+        read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (buf[0] == '1') udp_enabled = 1;
+    }
+    if (!udp_enabled) return 0;
 
-    for (int i = 0; i < g_queue_count; i++) {
-        if (g_unlock_queue[i].processed) continue;
+    udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp_sock < 0) {
+        udp_enabled = 0;
+        return -1;
+    }
 
-        SceNpTrophyId target_id = g_unlock_queue[i].id;
-        int64_t ts = g_unlock_queue[i].timestamp;
+    memset(&udp_addr, 0, sizeof(udp_addr));
+    udp_addr.sin_family = AF_INET;
+    udp_addr.sin_port = htons(UDP_LOG_PORT);
+    udp_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
 
-        LOG("process: trying id=0x%llx time=%lld",
-            (unsigned long long)target_id, (long long)ts);
+    int broadcast = 1;
+    setsockopt(udp_sock, SOL_SOCKET, SO_BROADCAST, &broadcast, sizeof(broadcast));
 
-        if (real_sceRtcSetCurrentTick) {
-            SceRtcTick tick = { .tick = ((uint64_t)ts + RTC_EPOCH_OFFSET) * USEC_PER_SEC };
-            int32_t rtc_r = real_sceRtcSetCurrentTick(&tick);
-            if (rtc_r < 0)
-                LOG("  RTC set failed: 0x%x", rtc_r);
-        }
+    final_printf("[%s] UDP logging enabled on port %d\n", PLUGIN_NAME, UDP_LOG_PORT);
+    return 0;
+}
 
-        if (!real_sceNpTrophyUnlockTrophy) {
-            LOG("  UnlockTrophy symbol missing!");
+static void cleanup_udp_logging(void) {
+    if (udp_sock >= 0) {
+        close(udp_sock);
+        udp_sock = -1;
+    }
+    udp_enabled = 0;
+}
+
+// ==================== HOOK INSTALLATION ====================
+
+// GoldHEN hook helper (from plugin_common or GoldHEN_Hook lib)
+extern int goldhen_hook_syscall(int syscall_num, void *hook_func, void **original_func);
+
+static int install_hooks(void) {
+    int installed = 0;
+
+    for (int i = 0; i < HOOK_COUNT; i++) {
+        hook_t *h = &hooks[i];
+
+        int ret = goldhen_hook_syscall(h->syscall_num, h->hook, &h->original);
+        if (ret != 0) {
+            final_printf("[%s] WARNING: Failed to hook %s (syscall %d): %d\n",
+                         PLUGIN_NAME, h->name, h->syscall_num, ret);
             continue;
         }
 
-        SceNpTrophyId plat = 0;
-        int32_t r = real_sceNpTrophyUnlockTrophy(g_ctx, g_handle, target_id, &plat);
-        if (r < 0) {
-            char err[256] = {0};
-            if (real_sceNpTrophyGetErrorString)
-                real_sceNpTrophyGetErrorString(r, err, sizeof(err));
-            LOG("  FAIL id=0x%llx ret=0x%x err=%s",
-                (unsigned long long)target_id, r, err);
-        } else {
-            LOG("  OK id=0x%llx plat=0x%llx",
-                (unsigned long long)target_id, (unsigned long long)plat);
-            g_unlock_queue[i].processed = 1;
+        installed++;
+        final_printf("[%s] Hooked: %s (syscall %d)\n", PLUGIN_NAME, h->name, h->syscall_num);
+    }
+
+    final_printf("[%s] Installed %d/%d hooks\n", PLUGIN_NAME, installed, HOOK_COUNT);
+    return installed > 0 ? 0 : -1;
+}
+
+static void remove_hooks(void) {
+    for (int i = 0; i < HOOK_COUNT; i++) {
+        hook_t *h = &hooks[i];
+        if (h->original) {
+            goldhen_hook_syscall(h->syscall_num, h->original, NULL);
+            final_printf("[%s] Restored: %s (syscall %d)\n", PLUGIN_NAME, h->name, h->syscall_num);
         }
     }
-
-    int done_count = 0;
-    for (int i = 0; i < g_queue_count; i++)
-        if (g_unlock_queue[i].processed) done_count++;
-
-    if (done_count > 0) {
-        rename(LIST_PATH, DONE_PATH);
-        NOTIFY("processed %d trophies", done_count);
-    }
-    LOG("process: DONE, processed=%d", done_count);
 }
 
-static void try_process(void) {
-    if (atomic_load(&g_done)) return;
-    if (!g_current_npwr[0]) { LOG("try_process: no NPWR"); return; }
-    if (g_ctx < 0 || g_handle < 0) { LOG("try_process: ctx/handle not ready"); return; }
-    if (g_queue_count == 0) { LOG("try_process: queue empty"); return; }
+// ==================== PLUGIN ENTRY POINTS ====================
 
-    atomic_store(&g_done, 1);
-    process_unlock_queue();
-}
-
-/* ────────────────────────────── Hook Implementations ────────────────────────────── */
-
-int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel) __attribute__((used));
-int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel) {
-    LOG("sceNpTrophyInit_hook: commId=%s svcLabel=%s",
-        commId ? commId : "NULL", svcLabel ? svcLabel : "NULL");
-    int32_t r = real_sceNpTrophyInit ? real_sceNpTrophyInit(commId, svcLabel) : -1;
-    LOG("  -> ret=%d", r);
-    if (r >= 0) try_process();
-    return r;
-}
-
-int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt) __attribute__((used));
-int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt) {
-    int32_t r = real_sceNpTrophyCreateContext ? real_sceNpTrophyCreateContext(ctx, userId, label, opt) : -1;
-    if (r >= 0 && ctx) {
-        g_ctx = *ctx;
-        LOG("CreateContext: ctx=%d", g_ctx);
-    }
-    if (label != 0) {
-        char npwr[32];
-        snprintf(npwr, sizeof(npwr), "NPWR%05x_00", label & 0xFFFFF);
-        LOG("CreateContext: label=0x%x -> %s", label, npwr);
-        if (strstr(g_current_npwr, "NPWR09798_00") && strcmp(npwr, g_current_npwr) != 0) {
-            strncpy(g_current_npwr, npwr, sizeof(g_current_npwr)-1);
-            LOG("Uncharted sub-game switch: %s", npwr);
-        }
-    }
-    return r;
-}
-
-int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h) __attribute__((used));
-int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h) {
-    int32_t r = real_sceNpTrophyCreateHandle ? real_sceNpTrophyCreateHandle(h) : -1;
-    if (r >= 0 && h) {
-        g_handle = *h;
-        LOG("CreateHandle: handle=%d", g_handle);
-    }
-    return r;
-}
-
-int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt) __attribute__((used));
-int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt) {
-    LOG("RegisterContext_hook: ctx=%d handle=%d", ctx, h);
-
-    if (!atomic_load(&g_hooks_installed)) {
-        resolve_symbols();
-        install_hooks();
-    }
-
-    if (!atomic_load(&g_init_done)) {
-        if (real_sceKernelGetProcessTitleId)
-            real_sceKernelGetProcessTitleId(g_title_id, sizeof(g_title_id));
-
-        const char *npwr = resolve_npwr(g_title_id);
-        if (npwr) {
-            strncpy(g_current_npwr, npwr, sizeof(g_current_npwr)-1);
-            if (real_sceNpTrophyInit)
-                real_sceNpTrophyInit(npwr, npwr);
-            LOG("Game detected: %s -> %s", g_title_id, npwr);
-            NOTIFY("%s -> %s", g_title_id, npwr);
-        } else {
-            LOG("WARNING: Unknown Title ID: %s", g_title_id);
-            NOTIFY("unknown game: %s", g_title_id);
-        }
-        atomic_store(&g_init_done, 1);
-    }
-
-    g_ctx = ctx;
-    g_handle = h;
-
-    if (g_queue_count == 0)
-        load_unlock_list();
-
-    return real_sceNpTrophyRegisterContext ? real_sceNpTrophyRegisterContext(ctx, h, opt) : -1;
-}
-
-/* ────────────────────────────── Plugin Entry Points ────────────────────────────── */
-
-int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
-    for (int i = 0; i < argc; i++)
-        if (strcmp(argv[i], "test") == 0)
-            g_test_mode = 1;
-
-    FILE *f = fopen(LOG_PATH, "a");
-    if (f) {
-        fprintf(f, "\n=== [trophy_restore v2.2.1] plugin_load ===\n");
-        fclose(f);
-    }
-
-    NOTIFY("v2.2.1 loaded");
+int32_t attr_public plugin_load(int32_t argc, const char* argv[]) {
+    final_printf("[GoldHEN] %s Plugin Started.\n", g_pluginName);
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
+    final_printf("[GoldHEN] Plugin Author(s): %s\n", g_pluginAuth);
 
-    load_config();
-    load_game_map();
+    char msg[128] = {0};
+    snprintf(msg, sizeof(msg), "Trophy Logger: %d hooks active", HOOK_COUNT);
+    NotifyStatic(TEX_ICON_SYSTEM, msg);
 
-    if (g_test_mode) {
-        NOTIFY("TEST MODE: parsing list only, no hooks installed");
-        load_unlock_list();
-        for (int i = 0; i < g_queue_count; i++)
-            LOG("TEST queue[%d]: id=0x%llx ts=%lld",
-                i, (unsigned long long)g_unlock_queue[i].id, (long long)g_unlock_queue[i].timestamp);
-        return 0;
+    if (init_logging() < 0) {
+        final_printf("[%s] Failed to init logging\n", PLUGIN_NAME);
+        return -1;
     }
 
-    if (g_startup_delay > 0) {
-        NOTIFY("waiting %ds for game init...", g_startup_delay);
-        sceKernelSleep(g_startup_delay);
+    if (install_hooks() < 0) {
+        final_printf("[%s] Failed to install hooks\n", PLUGIN_NAME);
+        cleanup_logging();
+        return -1;
     }
 
-    resolve_symbols();
-    install_hooks();
-
-    if (real_sceKernelGetProcessTitleId) {
-        real_sceKernelGetProcessTitleId(g_title_id, sizeof(g_title_id));
-        LOG("plugin_load: titleId=%s", g_title_id);
-        const char *npwr = resolve_npwr(g_title_id);
-        if (npwr) {
-            strncpy(g_current_npwr, npwr, sizeof(g_current_npwr)-1);
-            if (real_sceNpTrophyInit)
-                real_sceNpTrophyInit(npwr, npwr);
-            LOG("Pre-detected: %s -> %s", g_title_id, npwr);
-        }
-    }
-
-    NOTIFY("initialization complete");
+    final_printf("[%s] Plugin loaded successfully\n", PLUGIN_NAME);
     return 0;
 }
 
-int32_t attr_public plugin_unload(int32_t argc, const char *argv[]) {
+int32_t attr_public plugin_unload(int32_t argc, const char* argv[]) {
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
+    final_printf("[GoldHEN] %s Plugin Ended.\n", g_pluginName);
 
-    uninstall_hooks();
-    close_modules();
+    remove_hooks();
+    cleanup_logging();
 
-    LOG("plugin_unload: cleaned up");
     return 0;
 }
 
-int32_t attr_module_hidden module_start(int64_t argc, const void *args) { return 0; }
-int32_t attr_module_hidden module_stop(int64_t argc, const void *args) { return 0; }
+s32 attr_module_hidden module_start(s64 argc, const void *args) {
+    return 0;
+}
+
+s32 attr_module_hidden module_stop(s64 argc, const void *args) {
+    return 0;
+}
