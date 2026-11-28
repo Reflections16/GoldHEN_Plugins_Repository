@@ -451,6 +451,7 @@ static void try_process(void) {
 
 /* ────────────────────────────── Hook Implementations ────────────────────────────── */
 
+int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel) __attribute__((used));
 int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel) {
     LOG("sceNpTrophyInit_hook: commId=%s svcLabel=%s",
         commId ? commId : "NULL", svcLabel ? svcLabel : "NULL");
@@ -460,6 +461,7 @@ int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel) {
     return r;
 }
 
+int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt) __attribute__((used));
 int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt) {
     int32_t r = real_sceNpTrophyCreateContext ? real_sceNpTrophyCreateContext(ctx, userId, label, opt) : -1;
     if (r >= 0 && ctx) {
@@ -478,6 +480,7 @@ int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, u
     return r;
 }
 
+int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h) __attribute__((used));
 int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h) {
     int32_t r = real_sceNpTrophyCreateHandle ? real_sceNpTrophyCreateHandle(h) : -1;
     if (r >= 0 && h) {
@@ -487,6 +490,7 @@ int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h) {
     return r;
 }
 
+int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt) __attribute__((used));
 int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt) {
     LOG("RegisterContext_hook: ctx=%d handle=%d", ctx, h);
 
