@@ -18,7 +18,7 @@ TARGET_ELF   := $(BUILD_FOLDER)/elf$(TYPE)/$(OUTPUT_PRX)
 TARGETSTUB   := $(OUTPUT_PRX).so
 
 # Libraries linked into the ELF.
-LIBS := -lSceLibcInternal -lSceNpTrophy -lSceRtc -lGoldHEN_Hook -lkernel -lSceSysmodule
+LIBS = -lkernel -lgoldhen -lSceLibKernel -lSceLibc -lScePthread -lSceNet -lSceSysmodule
 
 EXTRAFLAGS := $(DEBUG_FLAGS) $(LOG_TYPE) -fcolor-diagnostics -Wall
 
