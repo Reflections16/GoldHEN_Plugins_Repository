@@ -295,11 +295,12 @@ static void load_unlock_list(void) {
 
 /* ────────────────────────────── Hook Forward Declarations ────────────────────────────── */
 /* MUST be before install_hooks() because HOOK32 macro takes &(name##_hook) */
+/* DO NOT use static - hook functions need external linkage for detour mechanism */
 
-static int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel);
-static int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt);
-static int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h);
-static int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt);
+int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel);
+int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt);
+int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h);
+int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt);
 
 /* ────────────────────────────── Symbol Resolution & Hooking ────────────────────────────── */
 
