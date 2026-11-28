@@ -293,6 +293,14 @@ static void load_unlock_list(void) {
     LOG("load_unlock_list: loaded %d trophies", g_queue_count);
 }
 
+/* ────────────────────────────── Hook Forward Declarations ────────────────────────────── */
+/* MUST be before install_hooks() because HOOK32 macro takes &(name##_hook) */
+
+static int32_t sceNpTrophyInit_hook(const char *commId, const char *svcLabel);
+static int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, uint32_t label, uint64_t opt);
+static int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h);
+static int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt);
+
 /* ────────────────────────────── Symbol Resolution & Hooking ────────────────────────────── */
 
 static void resolve_symbols(void) {
