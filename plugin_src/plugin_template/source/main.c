@@ -72,12 +72,12 @@ int32_t sceRtcSetCurrentTick(const SceRtcTick *t);
 int32_t sceKernelGetProcessTitleId(char *titleId, size_t len);
 int32_t sceKernelSleep(unsigned int seconds);
 
-/* ────────────────────────────── HOOK_INIT — MUST BE AT GLOBAL SCOPE ────────────────────────────── */
-
-HOOK_INIT(sceNpTrophyInit);
-HOOK_INIT(sceNpTrophyCreateContext);
-HOOK_INIT(sceNpTrophyCreateHandle);
-HOOK_INIT(sceNpTrophyRegisterContext);
+/* ────────────────────────────── HOOK_INIT REMOVED ────────────────────────────── */
+/* Manual Detour hooking used instead (no HOOK32 macro - needs link-time symbols) */
+/* HOOK_INIT(sceNpTrophyInit); */
+/* HOOK_INIT(sceNpTrophyCreateContext); */
+/* HOOK_INIT(sceNpTrophyCreateHandle); */
+/* HOOK_INIT(sceNpTrophyRegisterContext); */
 
 /* ────────────────────────────── Globals ────────────────────────────── */
 
@@ -303,6 +303,16 @@ int32_t sceNpTrophyCreateHandle_hook(SceNpTrophyHandle *h);
 int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandle h, uint64_t opt);
 
 /* ────────────────────────────── Symbol Resolution & Hooking ────────────────────────────── */
+/* Detour objects for manual hooking (no HOOK32 macro - it needs link-time symbols) */
+static void *g_detour_sceNpTrophyInit = NULL;
+static void *g_detour_sceNpTrophyCreateContext = NULL;
+static void *g_detour_sceNpTrophyCreateHandle = NULL;
+static void *g_detour_sceNpTrophyRegisterContext = NULL;
+
+/* External Detour API from libGoldHEN_Hook */
+extern void Detour_Construct(void *detour, int mode);
+extern void *Detour_DetourFunction(void *detour, uint64_t func_ptr, void *hook_ptr);
+extern void Detour_Destroy(void *detour);
 
 static void resolve_symbols(void) {
     if (atomic_exchange(&g_symbols_resolved, 1)) return;
@@ -342,21 +352,50 @@ static void install_hooks(void) {
     if (atomic_exchange(&g_hooks_installed, 1)) return;
     NOTIFY("installing hooks...");
 
-    HOOK32(sceNpTrophyInit);
-    HOOK32(sceNpTrophyCreateContext);
-    HOOK32(sceNpTrophyCreateHandle);
-    HOOK32(sceNpTrophyRegisterContext);
+    if (!real_sceNpTrophyInit || !real_sceNpTrophyCreateContext ||
+        !real_sceNpTrophyCreateHandle || !real_sceNpTrophyRegisterContext) {
+        LOG("install_hooks: missing symbols, aborting");
+        return;
+    }
 
-    LOG("hooks installed");
+    /* Allocate detour objects on heap (persistent) */
+    g_detour_sceNpTrophyInit = malloc(sizeof(void*) * 4);  // crude but works for 4 detours
+    if (!g_detour_sceNpTrophyInit) {
+        LOG("install_hooks: malloc failed");
+        return;
+    }
+    /* Layout: [0]=Init, [1]=CreateContext, [2]=CreateHandle, [3]=RegisterContext */
+    void **detours = (void**)g_detour_sceNpTrophyInit;
+    g_detour_sceNpTrophyInit = detours[0];
+    g_detour_sceNpTrophyCreateContext = detours[1];
+    g_detour_sceNpTrophyCreateHandle = detours[2];
+    g_detour_sceNpTrophyRegisterContext = detours[3];
+
+    Detour_Construct(g_detour_sceNpTrophyInit, 0);  // DetourMode_x32 = 0
+    Detour_Construct(g_detour_sceNpTrophyCreateContext, 0);
+    Detour_Construct(g_detour_sceNpTrophyCreateHandle, 0);
+    Detour_Construct(g_detour_sceNpTrophyRegisterContext, 0);
+
+    Detour_DetourFunction(g_detour_sceNpTrophyInit, (uint64_t)real_sceNpTrophyInit, (void*)sceNpTrophyInit_hook);
+    Detour_DetourFunction(g_detour_sceNpTrophyCreateContext, (uint64_t)real_sceNpTrophyCreateContext, (void*)sceNpTrophyCreateContext_hook);
+    Detour_DetourFunction(g_detour_sceNpTrophyCreateHandle, (uint64_t)real_sceNpTrophyCreateHandle, (void*)sceNpTrophyCreateHandle_hook);
+    Detour_DetourFunction(g_detour_sceNpTrophyRegisterContext, (uint64_t)real_sceNpTrophyRegisterContext, (void*)sceNpTrophyRegisterContext_hook);
+
+    LOG("hooks installed (manual Detour)");
     NOTIFY("hooks installed");
 }
 
 static void uninstall_hooks(void) {
     if (!atomic_load(&g_hooks_installed)) return;
-    UNHOOK(sceNpTrophyInit);
-    UNHOOK(sceNpTrophyCreateContext);
-    UNHOOK(sceNpTrophyCreateHandle);
-    UNHOOK(sceNpTrophyRegisterContext);
+
+    if (g_detour_sceNpTrophyInit) {
+        Detour_Destroy(g_detour_sceNpTrophyInit);
+        Detour_Destroy(g_detour_sceNpTrophyCreateContext);
+        Detour_Destroy(g_detour_sceNpTrophyCreateHandle);
+        Detour_Destroy(g_detour_sceNpTrophyRegisterContext);
+        free(g_detour_sceNpTrophyInit);
+        g_detour_sceNpTrophyInit = NULL;
+    }
     atomic_store(&g_hooks_installed, 0);
     LOG("hooks uninstalled");
 }
