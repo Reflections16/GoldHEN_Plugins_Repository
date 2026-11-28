@@ -1,11 +1,6 @@
 /**
  * trophy_restore — PS4 Trophy Restoration Plugin for GoldHEN
- * Version: 2.2.0 (Cleaned, Safe, Configurable)
- *
- * Build: place in GoldHEN plugin source tree, compile with PS4 SDK toolchain.
- * Config: /data/trophy_restore.cfg (optional)
- * List:   /data/trophy_unlock.txt  (format: 0xID;YYYY-MM-DD HH:MM[:SS])
- * Games:  /data/trophy_games.txt   (format: CUSAxxxxx=NPWRxxxxxx_00)
+ * Version: 2.2.1 (Fixed HOOK_INIT placement for GoldHEN SDK)
  */
 
 #include <stdio.h>
@@ -33,15 +28,15 @@
 #define MAX_GAMES           128
 #define DEFAULT_STARTUP_DELAY 3
 
-#define RTC_EPOCH_OFFSET    62135596800ULL   /* seconds 0001-01-01 → 1970-01-01 */
+#define RTC_EPOCH_OFFSET    62135596800ULL
 #define USEC_PER_SEC        1000000ULL
 
 /* ────────────────────────────── Plugin Metadata ────────────────────────────── */
 
 attr_public const char *g_pluginName = "trophy_restore";
-attr_public const char *g_pluginDesc = "Trophy restoration with custom timestamps (v2.2.0)";
+attr_public const char *g_pluginDesc = "Trophy restoration with custom timestamps (v2.2.1)";
 attr_public const char *g_pluginAuth = "production";
-attr_public u32 g_pluginVersion = 0x00020200;
+attr_public u32 g_pluginVersion = 0x00020201;
 
 /* ────────────────────────────── Types ────────────────────────────── */
 
@@ -54,7 +49,7 @@ typedef struct { uint64_t tick; } SceRtcTick;
 
 typedef struct {
     SceNpTrophyId id;
-    int64_t       timestamp;   /* Unix seconds (UTC) */
+    int64_t       timestamp;
     int           processed;
 } TrophyUnlock;
 
@@ -77,16 +72,12 @@ int32_t sceRtcSetCurrentTick(const SceRtcTick *t);
 int32_t sceKernelGetProcessTitleId(char *titleId, size_t len);
 int32_t sceKernelSleep(unsigned int seconds);
 
-/* GoldHEN hook macros (provided by plugin_common.h) */
-#ifndef HOOK_INIT
-#define HOOK_INIT(name)
-#endif
-#ifndef HOOK32
-#define HOOK32(name)
-#endif
-#ifndef UNHOOK
-#define UNHOOK(name)
-#endif
+/* ────────────────────────────── HOOK_INIT — MUST BE AT GLOBAL SCOPE ────────────────────────────── */
+
+HOOK_INIT(sceNpTrophyInit);
+HOOK_INIT(sceNpTrophyCreateContext);
+HOOK_INIT(sceNpTrophyCreateHandle);
+HOOK_INIT(sceNpTrophyRegisterContext);
 
 /* ────────────────────────────── Globals ────────────────────────────── */
 
@@ -184,7 +175,6 @@ static void load_config(void) {
 }
 
 static void load_game_map(void) {
-    /* Built-in defaults (kept for backwards compatibility) */
     static const GameMapEntry builtin[] = {
         {"CUSA00028", "NPWR05236_00"}, {"CUSA01395", "NPWR05212_00"},
         {"CUSA02344", "NPWR09798_00"}, {"CUSA02344", "NPWR09799_00"},
@@ -199,7 +189,6 @@ static void load_game_map(void) {
             g_game_map[g_game_map_count++] = builtin[i];
     }
 
-    /* Override / extend from external file */
     FILE *f = fopen(GAMES_PATH, "r");
     if (!f) return;
     char line[MAX_LINE_LEN];
@@ -231,17 +220,10 @@ static const char *resolve_npwr(const char *cusa) {
 
 /* ────────────────────────────── Time Parsing ────────────────────────────── */
 
-/* Supported formats:
- *   YYYY-MM-DD HH:MM
- *   YYYY-MM-DD HH:MM:SS
- *   ISO-8601: YYYY-MM-DDTHH:MM:SS (T or space)
- */
 static int64_t parse_time(const char *s) {
     int y, mo, d, h, mi, sec = 0;
-    char sep;
     int n = sscanf(s, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &sec);
     if (n < 5) {
-        /* Try ISO with 'T' */
         n = sscanf(s, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &sec);
         if (n < 5) return 0;
     }
@@ -283,7 +265,7 @@ static void load_unlock_list(void) {
     while (fgets(line, sizeof(line), f) && g_queue_count < MAX_TROPHIES) {
         trim(line);
         if (!line[0] || line[0] == '#') continue;
-        if (!strncmp(line, "tz=", 3)) continue;  /* ignore timezone hint */
+        if (!strncmp(line, "tz=", 3)) continue;
 
         char id_str[64], time_str[64];
         if (sscanf(line, "%63[^;];%63s", id_str, time_str) != 2) {
@@ -410,7 +392,6 @@ static void process_unlock_queue(void) {
         LOG("process: trying id=0x%llx time=%lld",
             (unsigned long long)target_id, (long long)ts);
 
-        /* Set RTC to desired timestamp (microseconds since 0001-01-01) */
         if (real_sceRtcSetCurrentTick) {
             SceRtcTick tick = { .tick = ((uint64_t)ts + RTC_EPOCH_OFFSET) * USEC_PER_SEC };
             int32_t rtc_r = real_sceRtcSetCurrentTick(&tick);
@@ -480,7 +461,6 @@ int32_t sceNpTrophyCreateContext_hook(SceNpTrophyContext *ctx, int32_t userId, u
         char npwr[32];
         snprintf(npwr, sizeof(npwr), "NPWR%05x_00", label & 0xFFFFF);
         LOG("CreateContext: label=0x%x -> %s", label, npwr);
-        /* Uncharted 4 sub-game switch detection */
         if (strstr(g_current_npwr, "NPWR09798_00") && strcmp(npwr, g_current_npwr) != 0) {
             strncpy(g_current_npwr, npwr, sizeof(g_current_npwr)-1);
             LOG("Uncharted sub-game switch: %s", npwr);
@@ -514,7 +494,7 @@ int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandl
         if (npwr) {
             strncpy(g_current_npwr, npwr, sizeof(g_current_npwr)-1);
             if (real_sceNpTrophyInit)
-                real_sceNpTrophyInit(npwr, npwr);  /* Note: calls our hook, but g_init_done prevents re-entry */
+                real_sceNpTrophyInit(npwr, npwr);
             LOG("Game detected: %s -> %s", g_title_id, npwr);
             NOTIFY("%s -> %s", g_title_id, npwr);
         } else {
@@ -536,18 +516,17 @@ int32_t sceNpTrophyRegisterContext_hook(SceNpTrophyContext ctx, SceNpTrophyHandl
 /* ────────────────────────────── Plugin Entry Points ────────────────────────────── */
 
 int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
-    /* Check for test mode flag */
     for (int i = 0; i < argc; i++)
         if (strcmp(argv[i], "test") == 0)
             g_test_mode = 1;
 
     FILE *f = fopen(LOG_PATH, "a");
     if (f) {
-        fprintf(f, "\n=== [trophy_restore v2.2.0] plugin_load ===\n");
+        fprintf(f, "\n=== [trophy_restore v2.2.1] plugin_load ===\n");
         fclose(f);
     }
 
-    NOTIFY("v2.2.0 loaded");
+    NOTIFY("v2.2.1 loaded");
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
 
     load_config();
@@ -570,7 +549,6 @@ int32_t attr_public plugin_load(int32_t argc, const char *argv[]) {
     resolve_symbols();
     install_hooks();
 
-    /* Early detection (before game calls Init) */
     if (real_sceKernelGetProcessTitleId) {
         real_sceKernelGetProcessTitleId(g_title_id, sizeof(g_title_id));
         LOG("plugin_load: titleId=%s", g_title_id);
