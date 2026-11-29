@@ -41,94 +41,54 @@ typedef struct {
     int syscall_num;
 } hook_t;
 
-// Logging state
-static int log_fd = -1;
-static struct sockaddr_in udp_addr;
-static int udp_sock = -1;
-static int udp_enabled = 0;
+// Forward declarations for hook functions
+static int64_t hook_sceNpTrophyRegisterContext(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyUnregisterContext(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyGetTrophyData(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyGetTrophyList(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyUnlockTrophy(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyCreateHandle(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyDestroyHandle(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyGetRequiredDiskSpace(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyInit(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNpTrophyTerm(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-// Forward declarations
-static void log_write(const char *fmt, ...);
-static void log_syscall(const char *name, int syscall_num, uint64_t *args, int nargs, int64_t ret);
-static int init_logging(void);
-static void cleanup_logging(void);
-static int init_udp_logging(void);
-static void cleanup_udp_logging(void);
-static int install_hooks(void);
-static void remove_hooks(void);
+static int64_t hook_open(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_close(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_read(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_write(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_mkdir(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_stat(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_lstat(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-// ==================== SYSCALL HOOK MACROS ====================
+static int64_t hook_sys_dynlib_prepare_dlclose(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_dynlib_dlsym(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_dynlib_dlopen(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-#define HOOK_SYSCALL(num, name, nargs) \
-    static int64_t hook_##name(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, \
-                               uint64_t arg5, uint64_t arg6, uint64_t arg7, uint64_t arg8) { \
-        int64_t ret; \
-        uint64_t args[] = {arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8}; \
-        typeof(hook_##name) *orig = (typeof(hook_##name) *)hooks[hook_idx_##name].original; \
-        ret = orig(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8); \
-        log_syscall(name, num, args, nargs, ret); \
-        return ret; \
-    }
+static int64_t hook_sys_thr_create(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_thr_exit(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_thr_suspend(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_thr_resume(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-// ==================== TROPHY API HOOKS ====================
+static int64_t hook_sys_kmq_open(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_kmq_close(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_kmq_send(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_kmq_recv(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sys_kmq_notify(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-HOOK_SYSCALL(540, sceNpTrophyRegisterContext, 4)
-HOOK_SYSCALL(541, sceNpTrophyUnregisterContext, 1)
-HOOK_SYSCALL(542, sceNpTrophyGetTrophyData, 5)
-HOOK_SYSCALL(543, sceNpTrophyGetTrophyList, 6)
-HOOK_SYSCALL(544, sceNpTrophyUnlockTrophy, 4)
-HOOK_SYSCALL(545, sceNpTrophyCreateHandle, 3)
-HOOK_SYSCALL(546, sceNpTrophyDestroyHandle, 1)
-HOOK_SYSCALL(547, sceNpTrophyGetRequiredDiskSpace, 3)
-HOOK_SYSCALL(548, sceNpTrophyInit, 2)
-HOOK_SYSCALL(549, sceNpTrophyTerm, 0)
+static int64_t hook_sceRtcGetCurrentTick(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceRtcGetCurrentClock(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceRtcGetTime_t(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceRtcSetTime_t(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceRtcGetTickResolution(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceRtcConvertUtcToLocalTime(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceRtcConvertLocalTimeToUtc(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_sceNetCtlGetInfo(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_gettimeofday(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_clock_gettime(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static int64_t hook_clock_settime(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-// ==================== FILE HOOKS ====================
-
-HOOK_SYSCALL(5, open, 3)
-HOOK_SYSCALL(3, close, 1)
-HOOK_SYSCALL(4, read, 3)
-HOOK_SYSCALL(4, write, 3)
-HOOK_SYSCALL(477, mkdir, 2)
-HOOK_SYSCALL(188, stat, 2)
-HOOK_SYSCALL(189, lstat, 2)
-
-// ==================== DYNLIB HOOKS ====================
-
-HOOK_SYSCALL(598, sys_dynlib_prepare_dlclose, 1)
-HOOK_SYSCALL(599, sys_dynlib_dlsym, 3)
-HOOK_SYSCALL(600, sys_dynlib_dlopen, 3)
-
-// ==================== THREAD HOOKS ====================
-
-HOOK_SYSCALL(461, sys_thr_create, 6)
-HOOK_SYSCALL(462, sys_thr_exit, 1)
-HOOK_SYSCALL(463, sys_thr_suspend, 2)
-HOOK_SYSCALL(464, sys_thr_resume, 1)
-
-// ==================== IPC HOOKS ====================
-
-HOOK_SYSCALL(525, sys_kmq_open, 3)
-HOOK_SYSCALL(526, sys_kmq_close, 1)
-HOOK_SYSCALL(527, sys_kmq_send, 4)
-HOOK_SYSCALL(528, sys_kmq_recv, 5)
-HOOK_SYSCALL(529, sys_kmq_notify, 3)
-
-// ==================== TIME/RTC HOOKS (Trophy Timestamp Sources) ====================
-
-HOOK_SYSCALL(340, sceRtcGetCurrentTick, 1)
-HOOK_SYSCALL(341, sceRtcGetCurrentClock, 2)
-HOOK_SYSCALL(342, sceRtcGetTime_t, 1)
-HOOK_SYSCALL(343, sceRtcSetTime_t, 1)
-HOOK_SYSCALL(344, sceRtcGetTickResolution, 1)
-HOOK_SYSCALL(345, sceRtcConvertUtcToLocalTime, 3)
-HOOK_SYSCALL(346, sceRtcConvertLocalTimeToUtc, 3)
-HOOK_SYSCALL(607, sceNetCtlGetInfo, 4)
-HOOK_SYSCALL(14, gettimeofday, 2)
-HOOK_SYSCALL(169, clock_gettime, 2)
-HOOK_SYSCALL(170, clock_settime, 2)
-
-// ==================== HOOK ARRAY ====================
+// ==================== HOOK ARRAY (MUST BE BEFORE HOOK_SYSCALL INVOCATIONS) ====================
 
 static hook_t hooks[] = {
     // Trophy API
@@ -181,7 +141,7 @@ static hook_t hooks[] = {
 
 #define HOOK_COUNT (sizeof(hooks) / sizeof(hooks[0]))
 
-// Hook indices
+// Hook indices (MUST BE BEFORE HOOK_SYSCALL INVOCATIONS)
 #define hook_idx_sceNpTrophyRegisterContext 0
 #define hook_idx_sceNpTrophyUnregisterContext 1
 #define hook_idx_sceNpTrophyGetTrophyData 2
@@ -223,7 +183,79 @@ static hook_t hooks[] = {
 #define hook_idx_clock_gettime 38
 #define hook_idx_clock_settime 39
 
+// ==================== SYSCALL HOOK MACRO ====================
+
+#define HOOK_SYSCALL(num, name, nargs, hook_func, hook_idx) \
+    static int64_t hook_func(uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, \
+                             uint64_t arg5, uint64_t arg6, uint64_t arg7, uint64_t arg8) { \
+        int64_t ret; \
+        uint64_t args[] = {arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8}; \
+        typeof(hook_func) *orig = (typeof(hook_func) *)hooks[hook_idx].original; \
+        ret = orig(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8); \
+        log_syscall(name, num, args, nargs, ret); \
+        return ret; \
+    }
+
+// ==================== HOOK INVOCATIONS (NOW hooks[] and hook_idx_* EXIST) ====================
+
+// Trophy API
+HOOK_SYSCALL(540, "sceNpTrophyRegisterContext", 4, hook_sceNpTrophyRegisterContext, hook_idx_sceNpTrophyRegisterContext)
+HOOK_SYSCALL(541, "sceNpTrophyUnregisterContext", 1, hook_sceNpTrophyUnregisterContext, hook_idx_sceNpTrophyUnregisterContext)
+HOOK_SYSCALL(542, "sceNpTrophyGetTrophyData", 5, hook_sceNpTrophyGetTrophyData, hook_idx_sceNpTrophyGetTrophyData)
+HOOK_SYSCALL(543, "sceNpTrophyGetTrophyList", 6, hook_sceNpTrophyGetTrophyList, hook_idx_sceNpTrophyGetTrophyList)
+HOOK_SYSCALL(544, "sceNpTrophyUnlockTrophy", 4, hook_sceNpTrophyUnlockTrophy, hook_idx_sceNpTrophyUnlockTrophy)
+HOOK_SYSCALL(545, "sceNpTrophyCreateHandle", 3, hook_sceNpTrophyCreateHandle, hook_idx_sceNpTrophyCreateHandle)
+HOOK_SYSCALL(546, "sceNpTrophyDestroyHandle", 1, hook_sceNpTrophyDestroyHandle, hook_idx_sceNpTrophyDestroyHandle)
+HOOK_SYSCALL(547, "sceNpTrophyGetRequiredDiskSpace", 3, hook_sceNpTrophyGetRequiredDiskSpace, hook_idx_sceNpTrophyGetRequiredDiskSpace)
+HOOK_SYSCALL(548, "sceNpTrophyInit", 2, hook_sceNpTrophyInit, hook_idx_sceNpTrophyInit)
+HOOK_SYSCALL(549, "sceNpTrophyTerm", 0, hook_sceNpTrophyTerm, hook_idx_sceNpTrophyTerm)
+
+// Files
+HOOK_SYSCALL(5, "open", 3, hook_open, hook_idx_open)
+HOOK_SYSCALL(3, "close", 1, hook_close, hook_idx_close)
+HOOK_SYSCALL(4, "read", 3, hook_read, hook_idx_read)
+HOOK_SYSCALL(4, "write", 3, hook_write, hook_idx_write)
+HOOK_SYSCALL(477, "mkdir", 2, hook_mkdir, hook_idx_mkdir)
+HOOK_SYSCALL(188, "stat", 2, hook_stat, hook_idx_stat)
+HOOK_SYSCALL(189, "lstat", 2, hook_lstat, hook_idx_lstat)
+
+// Dynlib
+HOOK_SYSCALL(598, "sys_dynlib_prepare_dlclose", 1, hook_sys_dynlib_prepare_dlclose, hook_idx_sys_dynlib_prepare_dlclose)
+HOOK_SYSCALL(599, "sys_dynlib_dlsym", 3, hook_sys_dynlib_dlsym, hook_idx_sys_dynlib_dlsym)
+HOOK_SYSCALL(600, "sys_dynlib_dlopen", 3, hook_sys_dynlib_dlopen, hook_idx_sys_dynlib_dlopen)
+
+// Threads
+HOOK_SYSCALL(461, "sys_thr_create", 6, hook_sys_thr_create, hook_idx_sys_thr_create)
+HOOK_SYSCALL(462, "sys_thr_exit", 1, hook_sys_thr_exit, hook_idx_sys_thr_exit)
+HOOK_SYSCALL(463, "sys_thr_suspend", 2, hook_sys_thr_suspend, hook_idx_sys_thr_suspend)
+HOOK_SYSCALL(464, "sys_thr_resume", 1, hook_sys_thr_resume, hook_idx_sys_thr_resume)
+
+// IPC
+HOOK_SYSCALL(525, "sys_kmq_open", 3, hook_sys_kmq_open, hook_idx_sys_kmq_open)
+HOOK_SYSCALL(526, "sys_kmq_close", 1, hook_sys_kmq_close, hook_idx_sys_kmq_close)
+HOOK_SYSCALL(527, "sys_kmq_send", 4, hook_sys_kmq_send, hook_idx_sys_kmq_send)
+HOOK_SYSCALL(528, "sys_kmq_recv", 5, hook_sys_kmq_recv, hook_idx_sys_kmq_recv)
+HOOK_SYSCALL(529, "sys_kmq_notify", 3, hook_sys_kmq_notify, hook_idx_sys_kmq_notify)
+
+// Time/RTC
+HOOK_SYSCALL(340, "sceRtcGetCurrentTick", 1, hook_sceRtcGetCurrentTick, hook_idx_sceRtcGetCurrentTick)
+HOOK_SYSCALL(341, "sceRtcGetCurrentClock", 2, hook_sceRtcGetCurrentClock, hook_idx_sceRtcGetCurrentClock)
+HOOK_SYSCALL(342, "sceRtcGetTime_t", 1, hook_sceRtcGetTime_t, hook_idx_sceRtcGetTime_t)
+HOOK_SYSCALL(343, "sceRtcSetTime_t", 1, hook_sceRtcSetTime_t, hook_idx_sceRtcSetTime_t)
+HOOK_SYSCALL(344, "sceRtcGetTickResolution", 1, hook_sceRtcGetTickResolution, hook_idx_sceRtcGetTickResolution)
+HOOK_SYSCALL(345, "sceRtcConvertUtcToLocalTime", 3, hook_sceRtcConvertUtcToLocalTime, hook_idx_sceRtcConvertUtcToLocalTime)
+HOOK_SYSCALL(346, "sceRtcConvertLocalTimeToUtc", 3, hook_sceRtcConvertLocalTimeToUtc, hook_idx_sceRtcConvertLocalTimeToUtc)
+HOOK_SYSCALL(607, "sceNetCtlGetInfo", 4, hook_sceNetCtlGetInfo, hook_idx_sceNetCtlGetInfo)
+HOOK_SYSCALL(14, "gettimeofday", 2, hook_gettimeofday, hook_idx_gettimeofday)
+HOOK_SYSCALL(169, "clock_gettime", 2, hook_clock_gettime, hook_idx_clock_gettime)
+HOOK_SYSCALL(170, "clock_settime", 2, hook_clock_settime, hook_idx_clock_settime)
+
 // ==================== LOGGING ====================
+
+static int log_fd = -1;
+static struct sockaddr_in udp_addr;
+static int udp_sock = -1;
+static int udp_enabled = 0;
 
 static void log_write(const char *fmt, ...) {
     char buf[MAX_LOG_LINE];
@@ -236,18 +268,15 @@ static void log_write(const char *fmt, ...) {
 
     if (len <= 0) return;
 
-    // File logging
     if (log_fd >= 0) {
         write(log_fd, buf, len);
         fsync(log_fd);
     }
 
-    // UDP logging (real-time)
     if (udp_enabled && udp_sock >= 0) {
         sendto(udp_sock, buf, len, 0, (struct sockaddr *)&udp_addr, sizeof(udp_addr));
     }
 
-    // Kernel log
     final_printf("%s", buf);
 }
 
@@ -334,7 +363,6 @@ static void cleanup_udp_logging(void) {
 
 // ==================== HOOK INSTALLATION ====================
 
-// GoldHEN hook helper (from plugin_common or GoldHEN_Hook lib)
 extern int goldhen_hook_syscall(int syscall_num, void *hook_func, void **original_func);
 
 static int install_hooks(void) {
